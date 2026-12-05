@@ -293,8 +293,14 @@ public:
     // Snapshot restore must report write errors before returning.
     if (write_worker_ && !has_aliases_ && !replace && bytes >= 64 * 1024 &&
         (!capped_ || bytes <= write_capacity_ ||
-         bytes - write_capacity_ <= freeBytes() / 2)) {
+         bytes - write_capacity_ <= (freeBytes() + idleBytes()) / 2)) {
       if (write_capacity_ < bytes) {
+        if (capped_) {
+          const size_t need = 2 * (bytes - write_capacity_);
+          const size_t slack = freeBytes();
+          if (need > slack)
+            reclaimIdle(need - slack);
+        }
         for (auto &plane : write_planes_)
           plane.reset();
         write_capacity_ = 0;
@@ -652,61 +658,138 @@ private:
            2 * write_capacity_;
   }
 
+  Buffer *findReusable(size_t capacity) {
+    Buffer *best = nullptr;
+    for (auto &buffer : buffers_) {
+      if (!buffer.used && buffer.capacity == capacity &&
+          (!best || buffer.resident > best->resident))
+        best = &buffer;
+    }
+    return best;
+  }
+
+  size_t idleBytes(const Buffer *keep = nullptr) const {
+    size_t total = 0;
+    for (const auto &buffer : buffers_) {
+      if (!buffer.used && &buffer != keep)
+        total += 2 * buffer.resident;
+    }
+    return total;
+  }
+
+  void reclaimIdle(size_t need, const Buffer *keep = nullptr,
+                   size_t prefer_capacity = 0) {
+    auto reclaimPass = [&](bool mismatched_only) {
+      for (auto &buffer : buffers_) {
+        if (need == 0)
+          return;
+        if (buffer.used || &buffer == keep || buffer.resident == 0)
+          continue;
+        if (mismatched_only && buffer.capacity == prefer_capacity)
+          continue;
+        const size_t take = std::min(buffer.resident, alignUp((need + 1) / 2));
+        discardTail(buffer, buffer.resident - take);
+        const size_t freed = 2 * take;
+        need = freed >= need ? 0 : need - freed;
+      }
+    };
+    if (prefer_capacity != 0)
+      reclaimPass(true);
+    if (need != 0)
+      reclaimPass(false);
+  }
+
   bool reserve(unsigned owner, size_t bytes, unsigned active, unsigned first,
                unsigned use, bool speculative) {
     auto &entry = layers_[owner];
-    size_t current = entry.buffer ? entry.buffer->resident : 0;
+    const size_t current = entry.buffer ? entry.buffer->resident : 0;
     bytes = std::max(alignUp(bytes), current);
-    const size_t extra = 2 * (bytes - current);
     if (capped_ && bytes > (total_budget_ - window_bytes_) / 2)
       return false;
-    if (capped_ && extra > freeBytes() && !speculative && write_capacity_) {
-      waitWrite();
-      for (auto &plane : write_planes_)
-        plane.reset();
-      write_capacity_ = 0;
-    }
-    while (capped_ && extra > freeBytes()) {
-      if (speculative && !rolling_)
-        return false;
-      // Protect the bound owner. Prefer an owner whose next use is farthest
-      // away. For speculation only borrow from beyond the requested use.
-      unsigned victim = inactive;
-      size_t farthest = 0, reclaimable = 0;
-      for (unsigned i = 0; i < layers_.size(); ++i) {
-        if (i == owner || i == active || !layers_[i].retained)
-          continue;
-        const auto &uses = layers_[i].uses;
-        const auto next = std::lower_bound(uses.begin(), uses.end(), first);
-        const size_t distance = next == uses.end() ? layers_.size() + i : *next;
-        if (speculative && distance <= use)
-          continue;
-        reclaimable += 2 * layers_[i].buffer->resident;
-        if (distance > farthest || victim == inactive) {
-          victim = i;
-          farthest = distance;
+
+    auto findTarget = [&]() -> Buffer * {
+      return entry.buffer ? entry.buffer : findReusable(entry.capacity);
+    };
+    auto extraFor = [&](const Buffer *target) -> size_t {
+      const size_t have = target ? target->resident : 0;
+      return bytes > have ? 2 * (bytes - have) : 0;
+    };
+
+    if (capped_) {
+      Buffer *target = findTarget();
+      size_t extra = extraFor(target);
+      if (extra > freeBytes()) {
+        const size_t other = idleBytes(target);
+        if (extra <= freeBytes() + other) {
+          reclaimIdle(extra - freeBytes(), target, entry.capacity);
+        } else {
+          if (speculative && !rolling_)
+            return false;
+          if (!speculative && write_capacity_) {
+            waitWrite();
+            for (auto &plane : write_planes_)
+              plane.reset();
+            write_capacity_ = 0;
+          }
+          while (true) {
+            target = findTarget();
+            extra = extraFor(target);
+            const size_t slack = freeBytes();
+            if (extra <= slack)
+              break;
+            const size_t reclaimable_idle = idleBytes(target);
+            if (extra <= slack + reclaimable_idle) {
+              reclaimIdle(extra - slack, target, entry.capacity);
+              break;
+            }
+            if (speculative && !rolling_)
+              return false;
+            const size_t deficit = extra - slack - reclaimable_idle;
+            // Protect the bound owner. Prefer an owner whose next use is
+            // farthest away. For speculation only borrow from beyond the
+            // requested use.
+            unsigned victim = inactive;
+            size_t farthest = 0, reclaimable = 0;
+            for (unsigned i = 0; i < layers_.size(); ++i) {
+              if (i == owner || i == active || !layers_[i].retained)
+                continue;
+              const auto &uses = layers_[i].uses;
+              const auto next =
+                std::lower_bound(uses.begin(), uses.end(), first);
+              const size_t distance =
+                next == uses.end() ? layers_.size() + i : *next;
+              if (speculative && distance <= use)
+                continue;
+              reclaimable += 2 * layers_[i].buffer->resident;
+              if (distance > farthest || victim == inactive) {
+                victim = i;
+                farthest = distance;
+              }
+            }
+            if (speculative && reclaimable < deficit)
+              return false;
+            if (victim != inactive) {
+              evict(victim, false);
+              if (speculative)
+                ++borrowed_owners_;
+              continue;
+            }
+            if (speculative || prefetched_.empty())
+              return false;
+            // Mandatory growth can displace the farthest queued read. Join it
+            // before returning its buffer; the file remains authoritative.
+            victim = prefetched_.back();
+            waitOwner(victim);
+            releaseBuffer(layers_[victim]);
+            next_search_ = 0;
+            ++discarded_prefetch_;
+          }
         }
       }
-      if (speculative && reclaimable < extra - freeBytes())
-        return false;
-      if (victim != inactive) {
-        evict(victim, false);
-        if (speculative)
-          ++borrowed_owners_;
-        continue;
-      }
-      if (speculative || prefetched_.empty())
-        return false;
-      // Mandatory growth can displace the farthest queued read. Join it
-      // before returning its buffer; the file remains authoritative.
-      victim = prefetched_.back();
-      waitOwner(victim);
-      releaseBuffer(layers_[victim]);
-      next_search_ = 0;
-      ++discarded_prefetch_;
     }
+
     if (!entry.buffer)
-      entry.buffer = &acquire(entry.capacity, bytes);
+      entry.buffer = &acquire(entry.capacity, entry.saved, bytes);
     else if (bytes > current)
       account(*entry.buffer, bytes);
     return true;
@@ -825,17 +908,15 @@ private:
     }
   }
 
-  Buffer &acquire(size_t capacity, size_t saved) {
+  Buffer &acquire(size_t capacity, size_t saved, size_t reserved) {
     std::lock_guard<std::mutex> lock(buffer_mutex_);
-    auto available = std::find_if(
-      buffers_.begin(), buffers_.end(), [capacity](const Buffer &buffer) {
-        return !buffer.used && buffer.capacity == capacity;
-      });
-    if (available == buffers_.end()) {
-      available = std::find_if(buffers_.begin(), buffers_.end(),
+    Buffer *available = findReusable(capacity);
+    if (!available) {
+      auto slot = std::find_if(buffers_.begin(), buffers_.end(),
                                [](const Buffer &buf) { return !buf.used; });
-      if (available == buffers_.end())
+      if (slot == buffers_.end())
         throw std::logic_error("KV FSU: no available layer buffer");
+      available = &*slot;
       auto key = std::make_unique<Mapping>(capacity);
       auto value = std::make_unique<Mapping>(capacity);
       resident_bytes_ -= 2 * available->resident;
@@ -848,18 +929,17 @@ private:
     }
 
     // Recycled pages within saved are overwritten by pread. The uncached
-    // tail must still enter the layer zero-filled (including after reset).
+    // tail must still enter the layer zero-filled (including after reset
+    // and during capped prefill/demand-miss reservations beyond saved).
     if (saved < available->resident)
       discardTail(*available, saved);
-    account(*available, saved);
+    account(*available, reserved);
     available->used = true;
     return *available;
   }
 
   void releaseBuffer(Layer &entry) {
     std::lock_guard<std::mutex> lock(buffer_mutex_);
-    if (capped_)
-      discardTail(*entry.buffer, 0);
     entry.buffer->used = false;
     entry.buffer = nullptr;
   }

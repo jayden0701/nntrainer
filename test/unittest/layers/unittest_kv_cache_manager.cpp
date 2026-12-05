@@ -1338,6 +1338,174 @@ TEST(KVCacheManagerFlash, capped_demand_reclaims_async_write_staging) {
   }
 }
 
+TEST(KVCacheManagerFlash, capped_reuses_released_buffers_within_budget) {
+  using Dim = ml::train::TensorDim;
+  const unsigned page = getpagesize(), width = page / 4; // 2 rows per page
+  // 4 uniform layers; budget holds 3 owners (e.g. 1 retained + 1 active +
+  // 1 prefetched) at 2 pages/plane (4 * page per owner).
+  const size_t cap = 12 * page;
+  const auto cap_str = std::to_string(cap);
+  ScopedEnv total("NNTR_KV_TOTAL_BYTES", cap_str.c_str());
+
+  struct Case {
+    size_t retention;
+    const char *rolling;
+  };
+  for (const auto &cfg :
+       {Case{0, "0"}, Case{4 * page, "0"}, Case{4 * page, "1"}}) {
+    const auto ret_str = std::to_string(cfg.retention);
+    ScopedEnv retention("NNTR_KV_RESIDENT_BYTES", ret_str.c_str());
+    ScopedEnv rolling("NNTR_KV_ROLLING", cfg.rolling);
+
+    causallm::KVCacheManager cache;
+    cache.setFlashStorage(std::filesystem::temp_directory_path().string(), 2);
+    cache.allocate(4, 1, 8, 1, width, Dim::DataType::FP16);
+
+    for (unsigned row = 0; row < 4; ++row) {
+      cache.beginFlashStep(row, row + 1);
+      for (unsigned layer = 0; layer < 4; ++layer) {
+        cache.beginFlashLayer(layer);
+        auto *k = cache.getKeyCache(layer).getData<uint16_t>();
+        auto *v = cache.getValueCache(layer).getData<uint16_t>();
+        for (unsigned r = 0; r < row; ++r) {
+          EXPECT_EQ(k[r * width], static_cast<uint16_t>(10 * layer + r + 1));
+          EXPECT_EQ(v[r * width], static_cast<uint16_t>(100 * layer + r + 1));
+        }
+        k[row * width] = static_cast<uint16_t>(10 * layer + row + 1);
+        v[row * width] = static_cast<uint16_t>(100 * layer + row + 1);
+        cache.finishFlashLayer(layer, row, row + 1);
+      }
+      cache.finishFlashStep();
+    }
+
+    ::testing::internal::CaptureStderr();
+    cache.reportFlashStorage();
+    const auto report = ::testing::internal::GetCapturedStderr();
+    const auto field = [&report](const std::string &name) {
+      const auto pos = report.find(" " + name + "=");
+      if (pos == std::string::npos)
+        throw std::runtime_error("missing FSU field: " + name);
+      return std::stoull(report.substr(pos + name.size() + 2));
+    };
+    EXPECT_LE(field("kv_payload_peak_bytes"), cap);
+    EXPECT_GT(field("reused_buffers"), 0u);
+    if (cfg.retention > 0)
+      EXPECT_GT(field("retained_owners"), 0u);
+  }
+}
+
+TEST(KVCacheManagerFlash,
+     capped_reused_buffer_zero_fills_uncached_tail_beyond_saved) {
+  using Dim = ml::train::TensorDim;
+  const unsigned page = getpagesize(), width = page / 4; // 2 rows per page
+  // Tight cap fits exactly 1 owner at 2 pages/plane (4 * page), lookahead=0 so
+  // every layer enters load() as a demand miss reusing the same buffer.
+  const size_t cap = 4 * page;
+  const auto cap_str = std::to_string(cap);
+  ScopedEnv total("NNTR_KV_TOTAL_BYTES", cap_str.c_str());
+  ScopedEnv retention("NNTR_KV_RESIDENT_BYTES", "0");
+
+  causallm::KVCacheManager cache;
+  cache.setFlashStorage(std::filesystem::temp_directory_path().string(), 0);
+  cache.allocate(2, 1, 8, 1, width, Dim::DataType::FP16);
+
+  // Step 1: layer 0 writes 3 rows (2 pages), layer 1 writes 1 row (1 page).
+  cache.beginFlashStep(0, 3);
+  cache.beginFlashLayer(0);
+  auto *k0 = cache.getKeyCache(0).getData<uint16_t>();
+  auto *v0 = cache.getValueCache(0).getData<uint16_t>();
+  std::fill_n(k0, 3 * width, static_cast<uint16_t>(0x1234));
+  std::fill_n(v0, 3 * width, static_cast<uint16_t>(0x5678));
+  cache.finishFlashLayer(0, 0, 3);
+
+  // Layer 1 has saved=0 while the idle buffer holds layer 0's 2 non-zero pages;
+  // reserving 3 rows (2 pages) must zero-fill all uncached pages.
+  cache.beginFlashLayer(1);
+  auto *k1 = cache.getKeyCache(1).getData<uint16_t>();
+  auto *v1 = cache.getValueCache(1).getData<uint16_t>();
+  for (unsigned i = 0; i < 3 * width; ++i) {
+    ASSERT_EQ(k1[i], 0u);
+    ASSERT_EQ(v1[i], 0u);
+  }
+  std::fill_n(k1, width, static_cast<uint16_t>(0xabcd));
+  std::fill_n(v1, width, static_cast<uint16_t>(0xef01));
+  cache.finishFlashLayer(1, 0, 1);
+  cache.finishFlashStep();
+
+  // Step 2: load layer 0 (leaves 2 non-zero pages in the idle buffer), then
+  // load layer 1 (saved=1 page, required=2 pages). Page 0 must come from layer
+  // 1's file (0xabcd/0xef01) and page 1 (rows [2, 3)) must be zero-filled.
+  cache.beginFlashStep(1, 3);
+  cache.beginFlashLayer(0);
+  EXPECT_EQ(cache.getKeyCache(0).getData<uint16_t>()[2 * width], 0x1234u);
+  cache.finishFlashLayer(0, 3, 3);
+
+  cache.beginFlashLayer(1);
+  k1 = cache.getKeyCache(1).getData<uint16_t>();
+  v1 = cache.getValueCache(1).getData<uint16_t>();
+  EXPECT_EQ(k1[0], 0xabcdu);
+  EXPECT_EQ(v1[0], 0xef01u);
+  for (unsigned i = 2 * width; i < 3 * width; ++i) {
+    ASSERT_EQ(k1[i], 0u);
+    ASSERT_EQ(v1[i], 0u);
+  }
+  cache.finishFlashLayer(1, 1, 1);
+  cache.finishFlashStep();
+
+  ::testing::internal::CaptureStderr();
+  cache.reportFlashStorage();
+  const auto report = ::testing::internal::GetCapturedStderr();
+  const auto field = [&report](const std::string &name) {
+    const auto pos = report.find(" " + name + "=");
+    if (pos == std::string::npos)
+      throw std::runtime_error("missing FSU field: " + name);
+    return std::stoull(report.substr(pos + name.size() + 2));
+  };
+  EXPECT_LE(field("kv_payload_peak_bytes"), cap);
+  EXPECT_GT(field("reused_buffers"), 0u);
+}
+
+TEST(KVCacheManagerFlash,
+     capped_reclaims_idle_buffers_before_evicting_retained_owners) {
+  using Dim = ml::train::TensorDim;
+  const unsigned page = getpagesize(), width = page / 4;
+  // Heterogeneous capacities: layer 0 (width) retained, layer 1 (2*width)
+  // evicted to idle, layer 2 (width) needs 1 page/plane while cap fits only
+  // 2 owners at 1 page/plane (4 * page). Idle layer 1 must be reclaimed so
+  // layer 0 remains retained.
+  const size_t cap = 4 * page;
+  const auto cap_str = std::to_string(cap);
+  const auto ret_str = std::to_string(2 * page);
+  ScopedEnv total("NNTR_KV_TOTAL_BYTES", cap_str.c_str());
+  ScopedEnv retention("NNTR_KV_RESIDENT_BYTES", ret_str.c_str());
+
+  causallm::KVCacheManager cache;
+  cache.setFlashStorage(std::filesystem::temp_directory_path().string(), 0);
+  cache.allocate(3, 1, 8, {width, 2 * width, width}, Dim::DataType::FP16,
+                 Dim::Format::NCHW);
+
+  cache.beginFlashStep(0, 1);
+  for (unsigned layer = 0; layer < 3; ++layer) {
+    cache.beginFlashLayer(layer);
+    cache.getKeyCache(layer).getData<uint16_t>()[0] =
+      static_cast<uint16_t>(layer + 1);
+    cache.finishFlashLayer(layer, 0, 1);
+  }
+  cache.finishFlashStep();
+
+  ::testing::internal::CaptureStderr();
+  cache.reportFlashStorage();
+  const auto report = ::testing::internal::GetCapturedStderr();
+  const auto field = [&report](const std::string &name) {
+    const auto pos = report.find(" " + name + "=");
+    if (pos == std::string::npos)
+      throw std::runtime_error("missing FSU field: " + name);
+    return std::stoull(report.substr(pos + name.size() + 2));
+  };
+  EXPECT_LE(field("kv_payload_peak_bytes"), cap);
+  EXPECT_EQ(field("retained_owners"), 1u);
+}
+
 TEST(KVCacheManagerFlash, mixed_storage_keeps_windowed_layers_off_flash) {
   using DT = ml::train::TensorDim::DataType;
   auto path =
